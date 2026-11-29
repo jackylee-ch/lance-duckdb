@@ -352,15 +352,6 @@ impl<'a> DirectoryManifestReader<'a> {
             .await
     }
 
-    async fn resolve(
-        &self,
-        version: u64,
-    ) -> lance::Result<lance_table::io::commit::ManifestLocation> {
-        self.handler
-            .resolve_version_location(self.dataset.refs.base(), version, &self.store.inner)
-            .await
-    }
-
     /// Commit time of `version` read from `location`; a manifest of another
     /// version or branch is an error.
     async fn timestamp_at(
@@ -378,11 +369,6 @@ impl<'a> DirectoryManifestReader<'a> {
             )));
         }
         Ok(manifest.timestamp())
-    }
-
-    async fn timestamp(&self, version: u64) -> lance::Result<chrono::DateTime<chrono::Utc>> {
-        let location = self.resolve(version).await?;
-        self.timestamp_at(version, &location).await
     }
 }
 
@@ -465,16 +451,18 @@ pub unsafe extern "C" fn lance_dataset_version_at_timestamp(
         let dataset = &handle.dataset;
         if directory && !lance_table::format::is_detached_version(head) {
             let reader = DirectoryManifestReader::new(dataset).await?;
+            let locations = reader.locations().await?;
+            let versions: Vec<u64> = locations.keys().copied().collect();
             if head > 1 {
                 let previous = head - 1;
-                if let Ok(timestamp) = reader.timestamp(previous).await {
-                    if cutoff.includes(timestamp) {
-                        return Ok(Some(previous));
+                if let Some(location) = locations.get(&previous) {
+                    if let Ok(timestamp) = reader.timestamp_at(previous, location).await {
+                        if cutoff.includes(timestamp) {
+                            return Ok(Some(previous));
+                        }
                     }
                 }
             }
-            let locations = reader.locations().await?;
-            let versions: Vec<u64> = locations.keys().copied().collect();
             return newest_version_at_cutoff(&versions, &cutoff, head, |version| {
                 reader.timestamp_at(version, &locations[&version])
             })
@@ -1778,6 +1766,139 @@ mod tests {
                 lance_dataset_version_at_timestamp(handle, before_first, 0, true, &mut out),
                 1
             );
+            lance_close_dataset(handle);
+        }
+
+        let _ = fs::remove_dir_all(dataset_dir);
+    }
+
+    /// 40 versions, V2 manifest names. A deep cutoff reads one manifest per
+    /// version from the listed locations; a recent one reads a single chunk.
+    /// Neither resolves a version again, so no HEAD probes are issued.
+    #[test]
+    fn test_version_at_timestamp_directory_reads_each_listed_manifest_once() {
+        let dataset_dir =
+            std::env::temp_dir().join(format!("ffi-dataset-at-ts-reads-{}", rand::random::<u64>()));
+        let uri = dataset_dir.to_string_lossy().to_string();
+        external_write(&uri, vec![0], WriteMode::Create);
+        for id in 1..40 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            external_write(&uri, vec![id], WriteMode::Append);
+        }
+
+        runtime::block_on(async {
+            let ds = Dataset::open(&uri).await?;
+            let reader = DirectoryManifestReader::new(&ds).await?;
+            let locations = reader.locations().await?;
+            let versions: Vec<u64> = locations.keys().copied().collect();
+            assert_eq!(versions, (1..=40).collect::<Vec<_>>());
+            for version in &versions {
+                let name = format!("{}.manifest", 18_446_744_073_709_551_615_u64 - version);
+                assert!(locations[version].path.as_ref().ends_with(&name));
+                assert!(locations[version].size.is_some());
+            }
+            let head = ds.version_id();
+
+            let reads = std::sync::Mutex::new(Vec::new());
+            let read = |version: u64| {
+                reads.lock().unwrap().push(version);
+                reader.timestamp_at(version, &locations[&version])
+            };
+
+            // Deep cutoff: only v1 is old enough, so every version below the
+            // pinned head is read once, each from its listed location.
+            let oldest = reader.timestamp_at(1, &locations[&1]).await?;
+            let cutoff = TimestampCutoff::new(oldest.timestamp_micros(), 0);
+            let selected = newest_version_at_cutoff(&versions, &cutoff, head, read).await?;
+            assert_eq!(selected, Some(1));
+            let mut deep = reads.into_inner().unwrap();
+            deep.sort_unstable();
+            assert_eq!(deep, (1..head).collect::<Vec<_>>());
+
+            // A recent cutoff stays within the newest chunk.
+            let reads = std::sync::Mutex::new(Vec::new());
+            let read = |version: u64| {
+                reads.lock().unwrap().push(version);
+                reader.timestamp_at(version, &locations[&version])
+            };
+            let recent = reader.timestamp_at(33, &locations[&33]).await?;
+            let cutoff = TimestampCutoff::new(recent.timestamp_micros(), 0);
+            let selected = newest_version_at_cutoff(&versions, &cutoff, head, read).await?;
+            assert_eq!(selected, Some(33));
+            let mut recent = reads.into_inner().unwrap();
+            recent.sort_unstable();
+            assert_eq!(recent, (24..head).collect::<Vec<_>>());
+            Ok::<_, lance::Error>(())
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(dataset_dir);
+    }
+
+    /// A legacy V1 store names manifests `3.manifest`, so a lexical listing is
+    /// not numerically ordered. The scan must sort by version and still agree
+    /// with the full listing.
+    #[test]
+    fn test_version_at_timestamp_directory_orders_legacy_manifest_names_numerically() {
+        let dataset_dir = std::env::temp_dir().join(format!(
+            "ffi-dataset-at-ts-legacy-{}",
+            rand::random::<u64>()
+        ));
+        let uri = dataset_dir.to_string_lossy().to_string();
+        external_write(&uri, vec![0], WriteMode::Create);
+        for id in 1..12 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            external_write(&uri, vec![id], WriteMode::Append);
+        }
+        let versions_dir = dataset_dir.join("_versions");
+        for version in 1..=12_u64 {
+            let v2 = versions_dir.join(format!(
+                "{}.manifest",
+                18_446_744_073_709_551_615_u64 - version
+            ));
+            let v1 = versions_dir.join(format!("{version}.manifest"));
+            fs::rename(&v2, &v1).unwrap();
+        }
+        let listed_names = runtime::block_on(async {
+            let ds = Dataset::open(&uri).await?;
+            let reader = DirectoryManifestReader::new(&ds).await?;
+            let locations = reader.locations().await?;
+            let names = locations
+                .values()
+                .map(|location| location.path.as_ref().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(names.len(), 12);
+            assert!(names[0].ends_with("_versions/1.manifest"), "{names:?}");
+            Ok::<_, lance::Error>(names)
+        })
+        .unwrap()
+        .unwrap();
+        // Version order, not the lexical order a V1 listing returns.
+        let expected = (1..=12)
+            .map(|version| format!("_versions/{version}.manifest"))
+            .collect::<Vec<_>>();
+        for (name, expected) in listed_names.iter().zip(&expected) {
+            assert!(name.ends_with(expected), "{name} vs {expected}");
+        }
+
+        let versions = runtime::block_on(async { Dataset::open(&uri).await?.versions().await })
+            .unwrap()
+            .unwrap();
+        unsafe {
+            let uri_c = CString::new(uri.clone()).unwrap();
+            let handle = lance_open_dataset(uri_c.as_ptr());
+            assert!(!handle.is_null());
+            for version in &versions {
+                let micros = version.timestamp.timestamp_micros()
+                    + i64::from(version.timestamp.timestamp_subsec_nanos() % 1_000 != 0);
+                let (mut scanned, mut listed) = (0u64, 0u64);
+                let scanned_rc =
+                    lance_dataset_version_at_timestamp(handle, micros, 0, true, &mut scanned);
+                let listed_rc =
+                    lance_dataset_version_at_timestamp(handle, micros, 0, false, &mut listed);
+                assert_eq!(scanned_rc, listed_rc, "version {}", version.version);
+                assert_eq!(scanned, listed, "version {}", version.version);
+            }
             lance_close_dataset(handle);
         }
 
