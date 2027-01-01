@@ -596,6 +596,11 @@ static void NormalizeLanceInsertBlobCasts(LogicalOperator &op) {
   }
 }
 
+static void LanceBlobPreBind(PlannerExtensionInput &input,
+                             SQLStatement &statement) {
+  RecordLanceQualifiedWriteTargets(input.context, statement);
+}
+
 static void LanceBlobPostBind(PlannerExtensionInput &input,
                               BoundStatement &statement) {
   if (statement.plan) {
@@ -647,6 +652,7 @@ void RegisterLanceBlobInput(ExtensionLoader &loader) {
 
 void RegisterLanceBlobPlannerExtension(DBConfig &config) {
   PlannerExtension extension;
+  extension.pre_bind_function = LanceBlobPreBind;
   extension.post_bind_function = LanceBlobPostBind;
   PlannerExtension::Register(config, std::move(extension));
 }

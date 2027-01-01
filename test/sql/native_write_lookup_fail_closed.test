@@ -119,6 +119,30 @@ SELECT (SELECT count(*) FROM b.main.t) AS rows,
 ----
 2	2	0
 
+# An explicitly qualified write target never goes through the search-path
+# named lookup, even when the source uses the same short name.
+statement ok
+INSERT INTO b.main.t SELECT id+10, src FROM t;
+
+query II
+SELECT id, src FROM b.main.t ORDER BY id;
+----
+2	b
+3	qualified
+12	b
+13	qualified
+
+# The unqualified target stays ambiguous when the source is qualified.
+statement error
+INSERT INTO t SELECT id+10, src FROM b.main.t;
+----
+Failed to open Lance directory table 't'
+
+query I
+SELECT count(*) FROM b.main.t;
+----
+4
+
 statement ok
 CREATE TABLE b.main.only_b AS SELECT 9::BIGINT AS id;
 
@@ -152,6 +176,12 @@ query I
 SELECT count(*) FROM memory.main.t;
 ----
 1
+
+# ANALYZE writes statistics through LOGICAL_VACUUM; the same redirect applies.
+statement error
+ANALYZE t;
+----
+Failed to open Lance directory table 't'
 
 # ALTER ADD PRIMARY KEY and CREATE UNIQUE INDEX bind as LOGICAL_CREATE_INDEX.
 statement error

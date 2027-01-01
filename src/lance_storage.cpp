@@ -29,6 +29,21 @@
 #include "duckdb/parser/parsed_data/create_trigger_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/parsed_data/extra_drop_info.hpp"
+#include "duckdb/parser/parsed_data/vacuum_info.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/statement/vacuum_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_copy_database.hpp"
@@ -39,6 +54,7 @@
 #include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
+#include "duckdb/planner/operator/logical_vacuum.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
@@ -934,7 +950,34 @@ public:
     unreadable_tables.push_back({catalog, schema, name, message});
   }
 
+  // An explicitly qualified write target never goes through the search-path
+  // named lookup, so a recorded unreadable table of the same short name must
+  // come from a source or another lookup. Only an unqualified write target can
+  // be silently redirected by the search path, so the guard applies to those.
+  void ResetQualifiedWriteTargets() { qualified_write_targets.clear(); }
+
+  void NoteQualifiedWriteTarget(const QualifiedName &name) {
+    // Only a fully qualified target has a fixed catalog: a schema-only name
+    // still walks the search path for its catalog, so the guard must apply.
+    if (!IsInvalidCatalog(name.Catalog()) && !IsInvalidSchema(name.Schema())) {
+      qualified_write_targets.push_back(name);
+    }
+  }
+
+  bool IsQualifiedWriteTarget(const QualifiedName &target) const {
+    for (const auto &name : qualified_write_targets) {
+      if (name.Catalog() == target.Catalog() &&
+          name.Schema() == target.Schema() && name.Name() == target.Name()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void RejectUnreadableWriteTarget(const QualifiedName &target) const {
+    if (IsQualifiedWriteTarget(target)) {
+      return;
+    }
     for (const auto &table : unreadable_tables) {
       if (table.name != target.Name() || (table.catalog == target.Catalog() &&
                                           table.schema == target.Schema())) {
@@ -996,6 +1039,7 @@ private:
   unordered_map<string, identifier_map_t<DirectoryNames>> directory_names;
   unordered_map<SchemaCatalogEntry *, identifier_map_t<Identifier>> rest_names;
   vector<UnreadableTable> unreadable_tables;
+  vector<QualifiedName> qualified_write_targets;
 };
 
 static void RecordLanceUnreadableTable(ClientContext &context,
@@ -1005,6 +1049,66 @@ static void RecordLanceUnreadableTable(ClientContext &context,
   auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
       "lance_catalog_entries");
   state->RecordUnreadableTable(context, catalog, schema, name, message);
+}
+
+void RecordLanceQualifiedWriteTargets(ClientContext &context,
+                                      SQLStatement &statement) {
+  auto state = context.registered_state->GetOrCreate<LanceCatalogQueryState>(
+      "lance_catalog_entries");
+  // Pre-bind runs once per statement, before the binder resolves any catalog
+  // entry. Discard the previous statement's targets here rather than in the
+  // lazy snapshot binding, which can run in the middle of this one.
+  state->ResetQualifiedWriteTargets();
+  auto note = [&](const QualifiedName &name) {
+    state->NoteQualifiedWriteTarget(name);
+  };
+  auto note_table = [&](const unique_ptr<TableRef> &ref) {
+    if (ref && ref->type == TableReferenceType::BASE_TABLE) {
+      note(ref->Cast<BaseTableRef>().GetQualifiedName());
+    }
+  };
+  switch (statement.type) {
+  case StatementType::INSERT_STATEMENT:
+    note(statement.Cast<InsertStatement>().node->qualified_name);
+    break;
+  case StatementType::UPDATE_STATEMENT:
+    note_table(statement.Cast<UpdateStatement>().node->table);
+    break;
+  case StatementType::DELETE_STATEMENT:
+    note_table(statement.Cast<DeleteStatement>().node->table);
+    break;
+  case StatementType::MERGE_INTO_STATEMENT:
+    note_table(statement.Cast<MergeIntoStatement>().node->target);
+    break;
+  case StatementType::VACUUM_STATEMENT:
+    note_table(statement.Cast<VacuumStatement>().info->ref);
+    break;
+  case StatementType::CREATE_STATEMENT: {
+    auto &info = *statement.Cast<CreateStatement>().info;
+    note(info.GetQualifiedName());
+    if (info.type == CatalogType::TRIGGER_ENTRY) {
+      auto &trigger = info.Cast<CreateTriggerInfo>();
+      if (trigger.base_table) {
+        note(trigger.base_table->GetQualifiedName());
+      }
+    }
+    break;
+  }
+  case StatementType::DROP_STATEMENT: {
+    auto &info = *statement.Cast<DropStatement>().info;
+    note(info.GetQualifiedName());
+    if (info.type == CatalogType::TRIGGER_ENTRY && info.extra_drop_info &&
+        info.extra_drop_info->info_type == ExtraDropInfoType::TRIGGER_INFO) {
+      note_table(info.extra_drop_info->Cast<ExtraDropTriggerInfo>().base_table);
+    }
+    break;
+  }
+  case StatementType::ALTER_STATEMENT:
+    note(statement.Cast<AlterStatement>().info->GetQualifiedName());
+    break;
+  default:
+    break;
+  }
 }
 
 // Catalog resolution is synchronous, but other pipelines can initialize their
@@ -3214,6 +3318,15 @@ void ValidateLanceWriteTargets(ClientContext &context, LogicalOperator &plan) {
       state->RejectUnreadableWriteTarget(
           LanceWriteTargetName(plan.Cast<LogicalCreateIndex>().table));
       break;
+    // ANALYZE writes statistics through the vacuum planner.
+    case LogicalOperatorType::LOGICAL_VACUUM: {
+      auto &vacuum = plan.Cast<LogicalVacuum>();
+      if (vacuum.HasTable()) {
+        state->RejectUnreadableWriteTarget(
+            LanceWriteTargetName(vacuum.GetTable()));
+      }
+      break;
+    }
     case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
       auto &create = plan.Cast<LogicalCreate>();
       if (create.schema && create.info &&
