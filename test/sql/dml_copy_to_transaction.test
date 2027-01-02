@@ -58,6 +58,12 @@ Not implemented Error: COPY TO (FORMAT lance) does not support explicit transact
 statement ok
 ROLLBACK;
 
+# A rejected COPY leaves no Lance data files behind.
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/copy_txn_new.lance/data/*');
+----
+0
+
 statement ok
 COPY (SELECT 99::BIGINT AS id) TO '{TEST_DIR}/copy_txn_new.lance' (FORMAT lance);
 
@@ -134,6 +140,32 @@ query I
 SELECT id FROM '{TEST_DIR}/copy_txn.lance';
 ----
 7
+
+# EXPORT DATABASE binds one Lance COPY per table. The target directory may be
+# created at bind time, but no Lance dataset may be published in a transaction.
+statement ok
+CREATE TABLE export_txn_src AS SELECT 42::BIGINT AS id;
+
+statement ok
+BEGIN;
+
+statement error
+EXPORT DATABASE '{TEST_DIR}/export_txn' (FORMAT lance);
+----
+Not implemented Error: COPY TO (FORMAT lance) does not support explicit transactions: Lance commits the dataset immediately and ROLLBACK cannot undo it
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/export_txn/*.lance/data/*');
+----
+0
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/export_txn/*');
+----
+0
 
 # Non-Lance COPY formats keep DuckDB's own behavior.
 statement ok
